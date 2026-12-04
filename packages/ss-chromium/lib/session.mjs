@@ -181,7 +181,16 @@ export function provisionExtension(config) {
   );
   if (!worker.startsWith(paths.extension + path.sep))
     throw new Error("The extension's service worker escapes its directory");
-  const session = { sessionId: "shared-profile", relayPort: port, publicKey };
+  const closeTokenPath = path.join(paths.daemon, "close-token");
+  const closeToken = existsSync(closeTokenPath)
+    ? readFileSync(closeTokenPath, "utf8")
+    : undefined;
+  const session = {
+    sessionId: "shared-profile",
+    relayPort: port,
+    publicKey,
+    closeToken,
+  };
   writeFileSync(
     worker,
     `globalThis.SS_CHROMIUM_SESSION=Object.freeze(${JSON.stringify(session)});\n` +
