@@ -77,6 +77,10 @@ describe("browser process matching", () => {
       commandLineArgument('x --user-data-dir="/a b" --y=1', "user-data-dir"),
       "/a b",
     );
+    assert.equal(
+      commandLineArgument('x "--user-data-dir=/a b" --y=1', "user-data-dir"),
+      "/a b",
+    );
     assert.equal(commandLineArgument("x --y=1", "y"), "1");
     assert.equal(commandLineArgument("x", "y"), undefined);
   });

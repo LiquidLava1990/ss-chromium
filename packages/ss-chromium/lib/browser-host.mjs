@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
 import { findRunningBrowser, verifyBrowser } from "./browser-process.mjs";
+import { closeAfterLastPage } from "./browser-window-lifetime.mjs";
 import { freePort, prepareShared, provisionExtension } from "./session.mjs";
 
 const RESTART_DELAY_MS = 100;
@@ -76,6 +77,16 @@ async function main() {
   /** @type {Promise<void> | undefined} */
   let recovering;
 
+  let windowLifetime = new AbortController();
+  const watchWindows = () => {
+    windowLifetime.abort();
+    windowLifetime = new AbortController();
+    void closeAfterLastPage(
+      /** @type {number} */ (metadata.debugPort),
+      windowLifetime.signal,
+    );
+  };
+
   const writeInfo = () =>
     writeFileSync(
       paths.hostInfo,
@@ -99,6 +110,7 @@ async function main() {
     if (existing) {
       Object.assign(metadata, existing, { adopted: true });
       writeInfo();
+      watchWindows();
       return;
     }
     metadata.adopted = false;
@@ -117,7 +129,9 @@ async function main() {
     });
     metadata.browserPid = browser.pid;
     writeInfo();
+    watchWindows();
     browser.once("exit", (code, signal) => {
+      windowLifetime.abort();
       // A normal close stays closed: the next browser request starts a new host.
       if (code === 0 && !signal) {
         server.close();
