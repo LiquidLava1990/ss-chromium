@@ -14,7 +14,11 @@ const execute = promisify(execFile);
  */
 export function commandLineArgument(command, name) {
   return command
-    .match(new RegExp(`(?:^|\\s)--${name}=(?:"([^"]+)"|(\\S+))`))
+    .match(
+      new RegExp(
+        `(?:^|\\s)(?:"--${name}=([^"]+)"|--${name}=(?:"([^"]+)"|([^"\\s]+)))`,
+      ),
+    )
     ?.slice(1)
     .find(Boolean);
 }
