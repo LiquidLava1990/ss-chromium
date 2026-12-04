@@ -77,6 +77,7 @@ export async function verifyBrowser(debugPort) {
     Number(endpoint.port) !== debugPort
   )
     throw new Error("Unexpected Chromium debugging endpoint");
+  return endpoint;
 }
 
 /**

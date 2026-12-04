@@ -34,7 +34,7 @@ beforeEach(async () => {
 
 it("closes stale owned tabs and deletes their saved restoration snapshot", async () => {
   await fakeBrowser.storage.local.set({
-    ssSessionWindows: [
+    ssRecoverableWindows: [
       { app: { id: old, name: "Old" }, urls: ["https://example.com/old"] },
       {
         app: { id: current, name: "Current" },
@@ -45,7 +45,8 @@ it("closes stale owned tabs and deletes their saved restoration snapshot", async
   expect(await maintain(current, new Set(), now)).toEqual([1]);
   expect(chrome.tabs.has(2)).toBe(true);
   expect(
-    (await fakeBrowser.storage.local.get("ssSessionWindows")).ssSessionWindows,
+    (await fakeBrowser.storage.local.get("ssRecoverableWindows"))
+      .ssRecoverableWindows,
   ).toEqual([
     {
       app: { id: current, name: "Current" },
@@ -105,12 +106,13 @@ it("preserves a stale session and its saved URLs when any tab is on a website", 
   const saved = [
     { app: { id: old, name: "Old" }, urls: ["about:blank", draftUrl] },
   ];
-  await fakeBrowser.storage.local.set({ ssSessionWindows: saved });
+  await fakeBrowser.storage.local.set({ ssRecoverableWindows: saved });
 
   expect(await maintain(current, new Set(), now)).toEqual([]);
   expect(fakeBrowser.tabs.remove).not.toHaveBeenCalled();
   expect(
-    (await fakeBrowser.storage.local.get("ssSessionWindows")).ssSessionWindows,
+    (await fakeBrowser.storage.local.get("ssRecoverableWindows"))
+      .ssRecoverableWindows,
   ).toEqual(saved);
 });
 

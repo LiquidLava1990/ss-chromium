@@ -8,28 +8,30 @@ import { groupTab, openAgentTab } from "./tab-groups";
 
 type SavedWindow = { app: AppInfo; urls: string[] };
 const savedWindows = storage.defineItem<SavedWindow[]>(
-  "local:ssSessionWindows",
+  "local:ssRecoverableWindows",
   { fallback: [] },
 );
 const restoredThisRun = storage.defineItem<boolean>(
   "session:ssWindowsRestored",
   { fallback: false },
 );
+const appliedCloseToken = storage.defineItem<string>(
+  "local:ssAppliedCloseToken",
+  {
+    fallback: "",
+  },
+);
 let restoring = true;
 let saveQueue: Promise<unknown> = Promise.resolve();
 const windowSnapshots = new Map<number, Map<string, SavedWindow>>();
-const closingWindows = new Map<number, Map<string, SavedWindow>>();
+const closingWindows = new Set<number>();
 const pendingRestores = new Map<string, Promise<number | null>>();
 const isolated = (id: string) => /^ss-window-[a-f0-9-]{36}$/.test(id);
 const restorable = (url: string) =>
   /^(https?:\/\/|file:\/\/|about:blank$)/.test(url);
 
 export async function forgetSSSession(appId: string) {
-  for (const snapshots of [
-    ...windowSnapshots.values(),
-    ...closingWindows.values(),
-  ])
-    snapshots.delete(appId);
+  for (const snapshots of windowSnapshots.values()) snapshots.delete(appId);
   const next = saveQueue.then(async () => {
     await savedWindows.setValue(
       (await savedWindows.getValue()).filter((entry) => entry.app.id !== appId),
@@ -39,11 +41,16 @@ export async function forgetSSSession(appId: string) {
   await next;
 }
 
-// Chrome removes the tabs of a closing window one by one. Do not replace the
-// last complete snapshot with those partial intermediate states.
-export function noteSSWindowClosing(windowId: number) {
-  const snapshot = windowSnapshots.get(windowId);
-  if (snapshot?.size) closingWindows.set(windowId, new Map(snapshot));
+export async function noteSSWindowClosing(windowId: number, tabId?: number) {
+  closingWindows.add(windowId);
+  const ids = [...(windowSnapshots.get(windowId)?.keys() ?? [])];
+  windowSnapshots.delete(windowId);
+  // A restarted worker may not have built a snapshot of the live window yet.
+  if (tabId !== undefined) {
+    const owner = (await appGroupsItem.getValue()).tabApps[tabId];
+    if (owner && isolated(owner)) ids.push(owner);
+  }
+  await Promise.all(ids.map(forgetSSSession));
 }
 
 // Session storage (and Chrome's tab/group IDs) does not survive a browser crash.
@@ -53,6 +60,7 @@ export async function saveSSWindows(
   groups: AppGroups,
 ) {
   if (restoring) return;
+  tabs = tabs.filter((tab) => !closingWindows.has(tab.windowId));
   windowSnapshots.clear();
   for (const tab of tabs) {
     const id = tab.id === undefined ? undefined : groups.tabApps[tab.id];
@@ -65,13 +73,9 @@ export async function saveSSWindows(
       snapshots.set(id, (snapshot = { app: { id, name: app.name }, urls: [] }));
     const url = tab.url || tab.pendingUrl || "about:blank";
     if (restorable(url)) snapshot.urls.push(url);
-    for (const [closingId, closingSnapshots] of closingWindows) {
-      if (closingId !== tab.windowId) closingSnapshots.delete(id);
-      if (!closingSnapshots.size) closingWindows.delete(closingId);
-    }
   }
   const apps = Object.entries(groups.apps).filter(([id]) => isolated(id));
-  if (!apps.length && !closingWindows.size) return;
+  if (!apps.length) return;
   const windows = apps.flatMap(([id, app]) => {
     const urls = tabs
       .filter((tab) => groups.tabApps[tab.id!] === id)
@@ -80,11 +84,6 @@ export async function saveSSWindows(
     return urls.length ? [{ app: { id, name: app.name }, urls }] : [];
   });
   const next = saveQueue.then(async () => {
-    const frozen = [...closingWindows.values()].flatMap((snapshots) => [
-      ...snapshots.values(),
-    ]);
-    const closing = new Set(frozen.map((entry) => entry.app.id));
-    const nextWindows = windows.filter((entry) => !closing.has(entry.app.id));
     const previous = await savedWindows.getValue();
     const merged = new Map(
       previous
@@ -98,12 +97,8 @@ export async function saveSSWindows(
         )
         .filter(Boolean),
     );
-    for (const id of liveIds) if (id && !closing.has(id)) merged.delete(id);
-    for (const entry of [
-      ...nextWindows,
-      ...frozen.filter((entry) => entry.urls.length),
-    ])
-      merged.set(entry.app.id, entry);
+    for (const id of liveIds) if (id) merged.delete(id);
+    for (const entry of windows) merged.set(entry.app.id, entry);
     await savedWindows.setValue([...merged.values()]);
   });
   saveQueue = next.catch(() => {});
@@ -114,6 +109,14 @@ export async function restoreSSWindows() {
   restoring = true;
   try {
     if (await restoredThisRun.getValue()) return;
+    const { SS_CHROMIUM_SESSION } = globalThis as typeof globalThis & {
+      SS_CHROMIUM_SESSION?: { closeToken?: string };
+    };
+    const closeToken = SS_CHROMIUM_SESSION?.closeToken;
+    if (closeToken && closeToken !== (await appliedCloseToken.getValue())) {
+      await savedWindows.setValue([]);
+      await appliedCloseToken.setValue(closeToken);
+    }
     const saved = await savedWindows.getValue();
     if (saved.length) {
       // Give native session restoration a chance, then rebind fresh group/tab IDs.

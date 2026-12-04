@@ -31,7 +31,7 @@ beforeEach(() => {
 
 it("restores multiple tabs into separate owned windows after browser state clears", async () => {
   await fakeBrowser.storage.local.set({
-    ssSessionWindows: [
+    ssRecoverableWindows: [
       { app: a, urls: ["https://example.com/a", "https://example.com/a2"] },
       { app: b, urls: ["https://example.com/b", "https://example.com/b2"] },
     ],
@@ -62,7 +62,7 @@ it("restores multiple tabs into separate owned windows after browser state clear
 
 it("does not duplicate windows when only the service worker restarts", async () => {
   await fakeBrowser.storage.local.set({
-    ssSessionWindows: [{ app: a, urls: ["https://example.com/a"] }],
+    ssRecoverableWindows: [{ app: a, urls: ["https://example.com/a"] }],
   });
   await restoreSSWindows();
   await restoreSSSession(a.id);
@@ -71,9 +71,23 @@ it("does not duplicate windows when only the service worker restarts", async () 
   expect(chrome.tabs.size).toBe(count);
 });
 
+it("clears closed-session snapshots on the first launch after close-all", async () => {
+  vi.stubGlobal("SS_CHROMIUM_SESSION", { closeToken: "first-close" });
+  try {
+    await fakeBrowser.storage.local.set({
+      ssRecoverableWindows: [{ app: a, urls: ["https://example.com/old"] }],
+    });
+    await restoreSSWindows();
+    expect(await restoreSSSession(a.id)).toBeNull();
+    expect(chrome.tabs.size).toBe(0);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("restores sessions when Chromium starts without a current window", async () => {
   await fakeBrowser.storage.local.set({
-    ssSessionWindows: [{ app: a, urls: ["https://example.com/a"] }],
+    ssRecoverableWindows: [{ app: a, urls: ["https://example.com/a"] }],
   });
   vi.spyOn(fakeBrowser.tabGroups, "query").mockRejectedValueOnce(
     new Error("No current window"),
@@ -94,7 +108,7 @@ it("rebinds a natively restored group instead of opening duplicate tabs", async 
   const id = await fakeBrowser.tabs.group({ tabIds: [tab.id] });
   await fakeBrowser.tabGroups.update(id, { title: a.name });
   await fakeBrowser.storage.local.set({
-    ssSessionWindows: [{ app: a, urls: ["https://example.com/a"] }],
+    ssRecoverableWindows: [{ app: a, urls: ["https://example.com/a"] }],
   });
   await restoreSSWindows();
   expect(chrome.tabs.size).toBe(1);
@@ -103,7 +117,7 @@ it("rebinds a natively restored group instead of opening duplicate tabs", async 
 
 it("does not reopen scripts, browser pages or unrelated application snapshots", async () => {
   await fakeBrowser.storage.local.set({
-    ssSessionWindows: [
+    ssRecoverableWindows: [
       {
         app: a,
         urls: [
@@ -125,7 +139,7 @@ it("does not reopen scripts, browser pages or unrelated application snapshots", 
   ]);
 });
 
-it("preserves a closing window while another conversation continues updating", async () => {
+it("forgets a closing window while preserving the other conversation", async () => {
   await restoreSSWindows();
   const a1 = chrome.addTab({
     id: 101,
@@ -150,15 +164,12 @@ it("preserves a closing window while another conversation continues updating", a
     tabApps: { [a1.id]: a.id, [a2.id]: a.id, [b1.id]: b.id },
   };
   await saveFakeTabs([a1, a2, b1], groups);
-  noteSSWindowClosing(501);
+  await noteSSWindowClosing(501);
   await saveFakeTabs([a2, b1], groups);
   await saveFakeTabs([b1], groups);
-  const saved = await fakeBrowser.storage.local.get("ssSessionWindows");
-  expect(saved.ssSessionWindows).toEqual(
-    expect.arrayContaining([
-      { app: a, urls: ["https://example.com/a1", "https://example.com/a2"] },
-      { app: b, urls: ["https://example.com/b1"] },
-    ]),
+  const saved = await fakeBrowser.storage.local.get("ssRecoverableWindows");
+  expect(saved.ssRecoverableWindows).toEqual(
+    expect.arrayContaining([{ app: b, urls: ["https://example.com/b1"] }]),
   );
 });
 
@@ -180,13 +191,13 @@ it("updates a snapshot when a single tab is closed normally", async () => {
   };
   await saveFakeTabs([first, second], groups);
   await saveFakeTabs([second], groups);
-  const saved = await fakeBrowser.storage.local.get("ssSessionWindows");
-  expect(saved.ssSessionWindows).toEqual([
+  const saved = await fakeBrowser.storage.local.get("ssRecoverableWindows");
+  expect(saved.ssRecoverableWindows).toEqual([
     { app: a, urls: ["https://example.com/second"] },
   ]);
 });
 
-it("preserves the last complete snapshot when the window closes before the save finishes", async () => {
+it("forgets a closed window even when its snapshot save was queued", async () => {
   await restoreSSWindows();
   const first = chrome.addTab({
     id: 301,
@@ -203,11 +214,9 @@ it("preserves the last complete snapshot when the window closes before the save 
     tabApps: { [first.id]: a.id, [second.id]: a.id },
   };
   const pending = saveFakeTabs([first, second], groups);
-  noteSSWindowClosing(701);
+  await noteSSWindowClosing(701);
   await pending;
   await saveFakeTabs([], groups);
-  const saved = await fakeBrowser.storage.local.get("ssSessionWindows");
-  expect(saved.ssSessionWindows).toEqual([
-    { app: a, urls: ["https://example.com/one", "https://example.com/two"] },
-  ]);
+  const saved = await fakeBrowser.storage.local.get("ssRecoverableWindows");
+  expect(saved.ssRecoverableWindows).toEqual([]);
 });

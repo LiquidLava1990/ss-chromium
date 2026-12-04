@@ -204,7 +204,12 @@ export class BrowserControl {
       changeInfo: Browser.tabs.OnUpdatedInfo,
     ) => void this.#onTabUpdated(tabId, changeInfo);
     const onTabRemoved = (tabId: number, info: Browser.tabs.OnRemovedInfo) => {
-      if (info.isWindowClosing) noteSSWindowClosing(info.windowId);
+      if (info.isWindowClosing) {
+        void noteSSWindowClosing(info.windowId, tabId).finally(() =>
+          this.#onTabRemoved(tabId),
+        );
+        return;
+      }
       void this.#onTabRemoved(tabId);
     };
     const onTabsChanged = () => this.#scheduleState();

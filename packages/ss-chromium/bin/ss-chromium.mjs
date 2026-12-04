@@ -2,10 +2,14 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 // ss-chromium: MCP server (default), installer and diagnostics. Every command is non-interactive.
-import { existsSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import WebSocket from "ws";
 
 import { installBrowser, resolveBrowser } from "../lib/browser-install.mjs";
+import { findRunningBrowser } from "../lib/browser-process.mjs";
+import { closeBrowser } from "../lib/close-browser.mjs";
 import { PACKAGE_ROOT, stateHome, statePaths } from "../lib/paths.mjs";
 import {
   configSnippet,
@@ -33,6 +37,7 @@ Usage:
       --no-register           Don't register with AI app CLIs
       --no-skill              Don't install the Claude skill
   ss-chromium launch          Open the shared browser for manual browsing or signing in
+  ss-chromium close-all       Quit the shared browser and close all of its windows
   ss-chromium doctor          Show paths, browser, relay port and vision settings
   ss-chromium config          Print the MCP config block for other AI apps
   ss-chromium uninstall       Unregister from AI app CLIs (state is kept; delete it by hand)
@@ -133,6 +138,22 @@ const COMMANDS = {
     console.log(`SS Chromium is running. Profile: ${browser.profile}`);
   },
   doctor,
+  "close-all": async () => {
+    const paths = statePaths(stateHome());
+    const { executable } = await resolveBrowser(paths);
+    const browser = await findRunningBrowser({
+      executable,
+      profile: paths.profile,
+    });
+    if (browser) await closeBrowser(browser, WebSocket);
+    mkdirSync(paths.daemon, { recursive: true, mode: 0o700 });
+    writeFileSync(path.join(paths.daemon, "close-token"), randomUUID(), {
+      mode: 0o600,
+    });
+    console.log(
+      browser ? "SS Chromium closed." : "SS Chromium is already closed.",
+    );
+  },
   config: () => console.log(configSnippet()),
   uninstall: () => {
     for (const result of unregisterClients())

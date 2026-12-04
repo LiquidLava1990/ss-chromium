@@ -186,6 +186,7 @@ nothing is sent anywhere.
 ss-chromium [mcp]       MCP server over stdio (what AI apps run)
 ss-chromium install     Download Chromium, register with Claude Code / Codex, add the skill
 ss-chromium launch      Open the shared browser
+ss-chromium close-all   Quit the shared browser and close all of its windows
 ss-chromium doctor      Show paths, browser, relay port and settings
 ss-chromium config      Print the MCP config block
 ss-chromium uninstall   Unregister from Claude Code / Codex (state is kept)
