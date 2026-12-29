@@ -284,7 +284,7 @@ describe("the thin process's MCP server", () => {
       text: "elsewhere.txt text/plain away",
       isError: false,
     });
-    expect(await run(`write ${path.join(home, "out/page.jpg")} x`)).toEqual({
+    expect(await run(`write "${path.join(home, "out/page.jpg")}" x`)).toEqual({
       text: path.join(home, "out/page.jpg"),
       isError: false,
     });

@@ -30,7 +30,7 @@ function normalized(file) {
 }
 
 /**
- * @typedef {{ ProcessId: number, ExecutablePath?: string | null, CommandLine?: string | null }} BrowserProcess
+ * @typedef {{ ProcessId: number, ExecutablePath?: string | null, CommandLine?: string | null, argv?: string[] }} BrowserProcess
  * @typedef {{ executable: string, profile: string }} BrowserIdentity
  */
 
@@ -41,13 +41,21 @@ function normalized(file) {
  * @returns {{ browserPid: number, debugPort: number } | null}
  */
 export function matchingBrowser(processes, config) {
+  const argument = (candidate, name) => {
+    const prefix = `--${name}=`;
+    return candidate.argv
+      ? candidate.argv
+          .find((arg) => arg.startsWith(prefix))
+          ?.slice(prefix.length)
+      : commandLineArgument(candidate.CommandLine || "", name);
+  };
   const matches = processes.filter((candidate) => {
     const command = candidate.CommandLine || "";
     if (!candidate.ExecutablePath || /(?:^|\s)--type=/.test(command))
       return false;
     if (normalized(candidate.ExecutablePath) !== normalized(config.executable))
       return false;
-    const profile = commandLineArgument(command, "user-data-dir");
+    const profile = argument(candidate, "user-data-dir");
     return !!profile && normalized(profile) === normalized(config.profile);
   });
   if (matches.length > 1)
@@ -55,9 +63,7 @@ export function matchingBrowser(processes, config) {
       "Several browsers run the SS Chromium profile. Close them all, then retry.",
     );
   if (!matches.length) return null;
-  const debugPort = Number(
-    commandLineArgument(matches[0].CommandLine || "", "remote-debugging-port"),
-  );
+  const debugPort = Number(argument(matches[0], "remote-debugging-port"));
   if (!Number.isInteger(debugPort) || debugPort < 1 || debugPort > 65535)
     throw new Error(
       "A browser that SS Chromium did not start is using its profile. Close it, then retry.",
@@ -124,6 +130,11 @@ export function parsePosixProcesses(stdout, executable) {
           ? executable
           : null,
       CommandLine: command,
+      // Chromium rewrites its Linux process title, flattening argv even in /proc.
+      argv: command
+        .slice(executable.length)
+        .trim()
+        .split(/\s+(?=--)/),
     }));
 }
 

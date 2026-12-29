@@ -63,11 +63,10 @@ export const createStubEngine: CreateCommandEngine = ({ backend }) => {
             break;
           }
           case "write": {
-            const [path = "", ...content] = rest;
-            text = await session.io.writeFile(
-              path,
-              Buffer.from(content.join(" ")),
-            );
+            const quoted = /^"([^"]+)" (.*)$/.exec(argument);
+            const path = quoted?.[1] ?? rest[0] ?? "";
+            const content = quoted?.[2] ?? rest.slice(1).join(" ");
+            text = await session.io.writeFile(path, Buffer.from(content));
             break;
           }
           case "unavailable":

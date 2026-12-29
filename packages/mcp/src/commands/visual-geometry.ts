@@ -2,8 +2,10 @@ import type { Page } from "playwright-core";
 
 import { StepError } from "@/commands/output";
 
+import { pageDom } from "./browser-dom";
+
 export async function visualGeometry(page: Page) {
-  return page.evaluate(() => ({
+  return pageDom(page, () => ({
     width: visualViewport?.width ?? innerWidth,
     height: visualViewport?.height ?? innerHeight,
     layoutWidth: innerWidth,

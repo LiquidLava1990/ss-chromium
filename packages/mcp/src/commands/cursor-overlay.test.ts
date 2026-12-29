@@ -2,6 +2,8 @@ import { expect, it } from "vitest";
 
 import { startHarness } from "@/commands/testing/harness";
 
+import { pageDom } from "./browser-dom";
+
 it("replaces an old cursor without rendering CSS text and leaves page clicks working", async () => {
   const h = await startHarness();
   try {
@@ -20,7 +22,8 @@ it("replaces an old cursor without rendering CSS text and leaves page clicks wor
         body: "<!doctype html><title>Cursor fixture</title><button>Target</button>",
       }),
     );
-    await page.addInitScript(() => {
+    await page.goto(url);
+    await pageDom(page, () => {
       const attachShadow = Element.prototype.attachShadow;
       Element.prototype.attachShadow = function (init) {
         const root = attachShadow.call(this, init);
@@ -29,7 +32,6 @@ it("replaces an old cursor without rendering CSS text and leaves page clicks wor
         return root;
       };
     });
-    await page.goto(url);
     await page.evaluate(() => {
       const previous = document.createElement("browsermcp-cursor");
       previous.id = "__browsermcp_cursor";
@@ -49,7 +51,7 @@ it("replaces an old cursor without rendering CSS text and leaves page clicks wor
       .poll(() => page.locator("button").textContent())
       .toBe("Clicked");
     expect(
-      await page.evaluate(() => {
+      await pageDom(page, () => {
         const host = document.getElementById("__browsermcp_cursor")!;
         const root = Reflect.get(window, "testCursorRoot") as ShadowRoot;
         return {
@@ -63,7 +65,7 @@ it("replaces an old cursor without rendering CSS text and leaves page clicks wor
       }),
     ).toEqual({
       count: 1,
-      text: "SS Chromium",
+      text: "Browser MCP",
       arrow: "#2563eb",
       labelBackground: "rgb(37, 99, 235)",
       pointerEvents: "none",

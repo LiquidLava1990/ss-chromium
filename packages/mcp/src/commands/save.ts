@@ -10,6 +10,8 @@ import type { StepContext } from "@/commands/commands";
 import { StepError } from "@/commands/output";
 import { parseTarget } from "@/commands/targets";
 
+import { elementDom, pageDom } from "./browser-dom";
+
 /** The largest file `download` fetches. Its bytes cross CDP and the relay as one base64 string, which stays well under Chrome's 64 MiB message limit */
 export const DOWNLOAD_MAX_BYTES = 25 * 1024 * 1024;
 
@@ -149,15 +151,17 @@ type Fetched =
 type FetchArgs = { url: string; max: number };
 
 /**
- * Fetches in the page, as its own scripts would, reading at most `max` bytes. For a target, it runs in the target's frame (an iframe's file is fetched as that frame would fetch it). Playwright serializes the function alone, so it takes its arguments either as `page.evaluate`'s only argument or as `locator.evaluate`'s second, after the element
+ * Fetch in the target frame, with browser origin checks and a bounded response.
  */
 function fetchInPage(
   where: Page | Locator,
   url: string,
   max: number,
 ): Promise<Fetched> {
-  const run = async (first: unknown, second?: FetchArgs): Promise<Fetched> => {
-    const { url, max } = (second ?? first) as FetchArgs;
+  const run = async (
+    input: FetchArgs | [Element, FetchArgs],
+  ): Promise<Fetched> => {
+    const { url, max } = Array.isArray(input) ? input[1] : input;
     {
       const absolute = new URL(url, document.baseURI).href;
       let response: Response;
@@ -216,8 +220,8 @@ function fetchInPage(
   };
   const args: FetchArgs = { url, max };
   return "goto" in where
-    ? where.evaluate(run, args)
-    : where.evaluate(run, args, { timeout: ACTION_TIMEOUT_MS });
+    ? pageDom(where, run, args)
+    : elementDom(where, run, args, { timeout: ACTION_TIMEOUT_MS });
 }
 
 /** The URL a link or media element points at, and a link's `download` name */
@@ -227,8 +231,9 @@ async function targetUrl(
 ): Promise<{ url: string; name: string | null; locator: Locator }> {
   const t = parseTarget(text);
   const locator = await resolveOne(page, t);
-  const found = await locator.evaluate(
-    (el) => {
+  const found = await elementDom(
+    locator,
+    ([el]) => {
       const link = el.closest(
         "a[href], area[href]",
       ) as HTMLAnchorElement | null;

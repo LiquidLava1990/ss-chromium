@@ -23,6 +23,8 @@ export type Welcome = Extract<DaemonMessage, { type: "welcome" }>;
 
 /** How long a probe waits for an answer */
 const PROBE_TIMEOUT_MS = 2000;
+/** How long the WebSocket upgrade may remain pending */
+const CONNECT_TIMEOUT_MS = 10_000;
 /** How long the daemon has to answer `hello` */
 const WELCOME_TIMEOUT_MS = 10_000;
 /** The daemon pings every 20 s; with nothing for this long, the connection is dead (the watchdog closes it) */
@@ -135,8 +137,10 @@ export class RelayConnection {
   watchdog(): void {
     if (
       this.#socket &&
-      this.#welcomed &&
-      Date.now() - this.#lastMessageAt > SILENCE_TIMEOUT_MS
+      ((this.#socket.readyState === this.#WebSocket.CONNECTING &&
+        Date.now() - this.#lastMessageAt > CONNECT_TIMEOUT_MS) ||
+        (this.#welcomed &&
+          Date.now() - this.#lastMessageAt > SILENCE_TIMEOUT_MS))
     ) {
       this.#socket.close();
     }
@@ -240,9 +244,11 @@ export class RelayConnection {
     this.#untrusted = false;
     this.#ready = Promise.resolve();
     this.#lastMessageAt = Date.now();
+    const connectTimer = setTimeout(() => ws.close(), CONNECT_TIMEOUT_MS);
     let welcomeTimer: ReturnType<typeof setTimeout> | undefined;
 
     ws.addEventListener("open", () => {
+      clearTimeout(connectTimer);
       welcomeTimer = setTimeout(() => ws.close(), WELCOME_TIMEOUT_MS);
       void this.#options
         .createHello(challenge)
@@ -277,6 +283,7 @@ export class RelayConnection {
       }
     });
     ws.addEventListener("close", (event: CloseEvent) => {
+      clearTimeout(connectTimer);
       clearTimeout(welcomeTimer);
       void this.#handleClose(ws, event.code, event.reason);
     });

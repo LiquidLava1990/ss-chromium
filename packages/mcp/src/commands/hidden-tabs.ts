@@ -7,6 +7,8 @@ import type { CDPSession, Page } from "playwright-core";
 
 import { sleep, StepError } from "@/commands/output";
 
+import { pageDom } from "./browser-dom";
+
 /** The engine's CDP session on each claimed page, which turns focus emulation on */
 const sessions = new WeakMap<Page, CDPSession>();
 
@@ -40,9 +42,10 @@ export const hiddenTabs = {
   /** `document.visibilityState`, which a hidden tab still answers */
   async isVisible(page: Page): Promise<boolean> {
     if (this.forceHidden) return false;
-    return await page
-      .evaluate(() => document.visibilityState === "visible")
-      .catch(() => true);
+    return await pageDom(
+      page,
+      () => document.visibilityState === "visible",
+    ).catch(() => true);
   },
 
   /** Before mouse or keyboard input and screenshots: turns emulation on again if the tab is hidden (e.g. another debugger turned it off), and fails if it stays hidden */

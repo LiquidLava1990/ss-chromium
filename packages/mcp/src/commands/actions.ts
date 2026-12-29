@@ -9,6 +9,8 @@ import { hiddenTabs } from "@/commands/hidden-tabs";
 import { isPageClosedError, sleep, StepError } from "@/commands/output";
 import { type Target, toLocator } from "@/commands/targets";
 
+import { pageDom, elementDom, elementFrame, visibleLabel } from "./browser-dom";
+
 /** How long locators wait for an element to appear */
 export const FIND_TIMEOUT_MS = 5000;
 /**
@@ -62,7 +64,7 @@ export async function resolveOne(
 }
 
 type Actionability =
-  | { ok: true; retargeted: boolean }
+  | { ok: true; x: number; y: number; localLabel?: string }
   | { ok: false; reason: "hidden" | "disabled" | "outside" }
   | { ok: false; reason: "covered"; by: string };
 
@@ -72,23 +74,8 @@ type Actionability =
 async function checkActionable(
   handle: ElementHandle<Element>,
 ): Promise<{ state: Actionability; handle: ElementHandle<Element> }> {
-  const labelHandle = await handle.evaluateHandle((el) => {
-    const input = el as HTMLInputElement;
-    const box = el.getBoundingClientRect();
-    const hidden =
-      box.width === 0 ||
-      box.height === 0 ||
-      getComputedStyle(el).visibility === "hidden" ||
-      getComputedStyle(el).opacity === "0";
-    if (hidden && input.labels?.length) {
-      for (const label of input.labels) {
-        if (label.getBoundingClientRect().width > 0) return label;
-      }
-    }
-    return el;
-  });
-  const target = (labelHandle.asElement() ?? handle) as ElementHandle<Element>;
-  const state = await target.evaluate((el): Actionability => {
+  const target = handle;
+  const state = await elementDom(target, ([el]): Actionability => {
     const view = el.ownerDocument!.defaultView ?? window;
     let box = el.getBoundingClientRect();
     if (
@@ -105,7 +92,14 @@ async function checkActionable(
       box = el.getBoundingClientRect();
     }
     const style = view.getComputedStyle(el);
-    if (box.width === 0 || box.height === 0 || style.visibility === "hidden") {
+    if (
+      box.width === 0 ||
+      box.height === 0 ||
+      style.visibility === "hidden" ||
+      (el instanceof HTMLInputElement &&
+        style.opacity === "0" &&
+        el.labels?.length)
+    ) {
       return { ok: false, reason: "hidden" };
     }
     if (
@@ -114,8 +108,10 @@ async function checkActionable(
     ) {
       return { ok: false, reason: "disabled" };
     }
-    const x = box.left + Math.min(box.width, view.innerWidth - box.left) / 2;
-    const y = box.top + Math.min(box.height, view.innerHeight - box.top) / 2;
+    const x =
+      (Math.max(0, box.left) + Math.min(view.innerWidth, box.right)) / 2;
+    const y =
+      (Math.max(0, box.top) + Math.min(view.innerHeight, box.bottom)) / 2;
     if (x < 0 || y < 0) return { ok: false, reason: "outside" };
     let hit: Element | null = el.ownerDocument!.elementFromPoint(x, y);
     while (hit?.shadowRoot) {
@@ -133,12 +129,18 @@ async function checkActionable(
       }
       return false;
     };
-    if (!hit || within(hit)) return { ok: true, retargeted: false };
+    if (!hit || within(hit)) {
+      const localLabel =
+        el instanceof HTMLButtonElement && !el.form && !el.closest("a[href]")
+          ? el.textContent?.slice(0, 128)
+          : undefined;
+      return { ok: true, x, y, localLabel };
+    }
     // A label for the element, e.g. a styled checkbox, receives the click for it
     if ((el as HTMLInputElement).labels) {
       for (const label of (el as HTMLInputElement).labels ?? []) {
         if (label === hit || label.contains(hit)) {
-          return { ok: true, retargeted: false };
+          return { ok: true, x, y };
         }
       }
     }
@@ -152,7 +154,14 @@ async function checkActionable(
     };
     return { ok: false, reason: "covered", by: describe(hit) };
   });
-  if (state.ok && target !== handle) state.retargeted = true;
+  if (!state.ok && state.reason === "hidden") {
+    const label = await visibleLabel(handle);
+    if (label) {
+      const checked = await checkActionable(label);
+
+      return checked;
+    }
+  }
   return { state, handle: target };
 }
 
@@ -160,73 +169,85 @@ export type PointerTarget = {
   handle: ElementHandle;
   x: number;
   y: number;
+  localLabel?: string;
   scaledFrame?: boolean;
 };
 
-async function framePointer(handle: ElementHandle) {
-  let point = await handle.evaluate((node) => {
-    const el = node as Element;
-    const r = el.getBoundingClientRect();
-    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
-  });
-  let frame = await handle.ownerFrame();
+async function framePointer(
+  handle: ElementHandle,
+  measured?: { x: number; y: number },
+) {
+  let point = measured
+    ? { x: measured.x, y: measured.y }
+    : await elementDom(handle, ([node]) => {
+        const el = node as Element;
+        const r = el.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      });
+  let frame: import("playwright-core").Frame | null = elementFrame(handle);
   let scaledFrame = false;
   while (frame?.parentFrame()) {
     const host = await frame.frameElement();
-    const mapped = await host.evaluate((element, point) => {
-      const el = element as HTMLIFrameElement;
-      let r = el.getBoundingClientRect();
-      if (
-        r.bottom <= 0 ||
-        r.right <= 0 ||
-        r.top >= innerHeight ||
-        r.left >= innerWidth
-      ) {
-        el.scrollIntoView({
-          block: "center",
-          inline: "center",
-          behavior: "instant",
-        });
-        r = el.getBoundingClientRect();
-      }
-      for (let n: Element | null = el; n; n = n.parentElement) {
-        const transform = getComputedStyle(n).transform;
-        if (transform === "none") continue;
-        const matrix = new DOMMatrix(transform);
+    const mapped = await elementDom(
+      host,
+      ([element, point]) => {
+        const el = element as HTMLIFrameElement;
+        let r = el.getBoundingClientRect();
         if (
-          !matrix.is2D ||
-          Math.abs(matrix.b) > 1e-5 ||
-          Math.abs(matrix.c) > 1e-5 ||
-          matrix.a <= 0 ||
-          matrix.d <= 0
-        )
+          r.bottom <= 0 ||
+          r.right <= 0 ||
+          r.top >= innerHeight ||
+          r.left >= innerWidth
+        ) {
+          el.scrollIntoView({
+            block: "center",
+            inline: "center",
+            behavior: "instant",
+          });
+          r = el.getBoundingClientRect();
+        }
+        for (let n: Element | null = el; n; n = n.parentElement) {
+          const transform = getComputedStyle(n).transform;
+          if (transform === "none") continue;
+          const matrix = new DOMMatrix(transform);
+          if (
+            !matrix.is2D ||
+            Math.abs(matrix.b) > 1e-5 ||
+            Math.abs(matrix.c) > 1e-5 ||
+            matrix.a <= 0 ||
+            matrix.d <= 0
+          )
+            return {
+              error: "Iframe rotation or perspective is unsupported",
+            } as const;
+        }
+        if (!el.offsetWidth || !el.offsetHeight)
+          return { error: "Iframe isn't visible" } as const;
+        const sx = r.width / el.offsetWidth,
+          sy = r.height / el.offsetHeight;
+        const style = getComputedStyle(el);
+        const x =
+          r.x + (el.clientLeft + parseFloat(style.paddingLeft) + point.x) * sx;
+        const y =
+          r.y + (el.clientTop + parseFloat(style.paddingTop) + point.y) * sy;
+        let hit = document.elementFromPoint(x, y);
+        while (hit?.shadowRoot) {
+          const inner = hit.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }
+        if (hit !== el)
           return {
-            error: "Iframe rotation or perspective is unsupported",
+            error: "Iframe is covered or outside the viewport",
           } as const;
-      }
-      if (!el.offsetWidth || !el.offsetHeight)
-        return { error: "Iframe isn't visible" } as const;
-      const sx = r.width / el.offsetWidth,
-        sy = r.height / el.offsetHeight;
-      const style = getComputedStyle(el);
-      const x =
-        r.x + (el.clientLeft + parseFloat(style.paddingLeft) + point.x) * sx;
-      const y =
-        r.y + (el.clientTop + parseFloat(style.paddingTop) + point.y) * sy;
-      let hit = document.elementFromPoint(x, y);
-      while (hit?.shadowRoot) {
-        const inner = hit.shadowRoot.elementFromPoint(x, y);
-        if (!inner || inner === hit) break;
-        hit = inner;
-      }
-      if (hit !== el)
-        return { error: "Iframe is covered or outside the viewport" } as const;
-      return {
-        x,
-        y,
-        scaled: Math.abs(sx - 1) > 1e-5 || Math.abs(sy - 1) > 1e-5,
-      };
-    }, point);
+        return {
+          x,
+          y,
+          scaled: Math.abs(sx - 1) > 1e-5 || Math.abs(sy - 1) > 1e-5,
+        };
+      },
+      point,
+    );
     await host.dispose();
     if ("error" in mapped) throw new StepError(mapped.error);
     point = { x: mapped.x, y: mapped.y };
@@ -249,14 +270,11 @@ export async function preparePointer(
   for (;;) {
     const { state, handle: target } = await checkActionable(handle);
     if (state.ok) {
-      const box = await target.boundingBox();
-      if (box) {
-        const measured = await framePointer(target);
-        return {
-          handle: target,
-          ...measured,
-        };
-      }
+      return {
+        handle: target,
+        localLabel: state.localLabel,
+        ...(await framePointer(target, state)),
+      };
     } else if (Date.now() >= deadline) {
       if (state.reason === "covered") {
         throw new StepError(
@@ -269,6 +287,7 @@ export async function preparePointer(
           : `${source} isn't visible`,
       );
     }
+
     await sleep(100);
   }
 }
@@ -356,64 +375,78 @@ export async function drag(page: Page, from: PointerTarget, to: PointerTarget) {
 // --- Cursor overlay ---
 
 /**
- * Shows where the agent acts, unlike the user's own cursor (a small black arrow): a large blue arrow with a glow and a "Browser MCP" label, gliding to each point in about 300 ms. It's `aria-hidden` (out of snapshots), `pointer-events: none` (out of hit-testing) and lives on `<html>`, outside `body`
+ * Shows where the agent acts, unlike the user's own cursor (a small black arrow): a large blue arrow with a glow and a "Browser MCP" label, tracking each point immediately. It's `aria-hidden` (out of snapshots), `pointer-events: none` (out of hit-testing) and lives on `<html>`, outside `body`
  */
-export async function moveCursor(page: Page, x: number, y: number) {
-  await page
-    .evaluate(
-      ([x, y]) => {
-        const id = "__browsermcp_cursor";
-        let host = document.getElementById(id);
-        if (!host?.hasAttribute("data-cursor-dom")) {
-          const previous = host;
-          host = document.createElement("browsermcp-cursor");
-          host.id = id;
-          host.setAttribute("aria-hidden", "true");
-          host.setAttribute("data-cursor-dom", "");
-          host.style.cssText =
-            "position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;transition:transform 300ms ease-out;";
-          host.style.transform = `translate(${x}px, ${y}px)`;
-          // Build the overlay without HTML or stylesheet text that a site can expose.
-          const svg = "http://www.w3.org/2000/svg";
-          const arrow = document.createElementNS(svg, "svg");
-          arrow.setAttribute("width", "30");
-          arrow.setAttribute("height", "36");
-          arrow.setAttribute("viewBox", "0 0 20 24");
-          arrow.style.cssText =
-            "position:absolute;left:-3px;top:-3px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45)) drop-shadow(0 0 6px rgba(37,99,235,.9));";
-          const path = document.createElementNS(svg, "path");
-          path.setAttribute(
-            "d",
-            "M1 1 L1 19 L6 14.5 L9.5 22 L12.5 20.7 L9 13.3 L15.5 13 Z",
-          );
-          path.setAttribute("fill", "#2563eb");
-          path.setAttribute("stroke", "#fff");
-          path.setAttribute("stroke-width", "1.6");
-          path.setAttribute("stroke-linejoin", "round");
-          arrow.appendChild(path);
+const cursorPositions = new WeakMap<Page, [number, number]>();
 
-          const label = document.createElement("div");
-          label.textContent = "SS Chromium";
-          label.style.cssText =
-            "position:absolute;left:22px;top:26px;padding:3px 9px;border-radius:999px;background:#2563eb;color:#fff;font:600 12px/16px system-ui,-apple-system,sans-serif;white-space:nowrap;border:1.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);";
-          host.attachShadow({ mode: "closed" }).append(arrow, label);
-          previous?.remove();
-          document.documentElement.appendChild(host);
-        }
+export async function moveCursor(page: Page, x: number, y: number) {
+  if (!cursorPositions.has(page)) {
+    page.on("domcontentloaded", () => {
+      const position = cursorPositions.get(page);
+      if (position && !page.isClosed()) void drawCursor(page, ...position);
+    });
+  }
+  cursorPositions.set(page, [x, y]);
+  await drawCursor(page, x, y);
+}
+
+async function drawCursor(page: Page, x: number, y: number) {
+  await pageDom(
+    page,
+    ([x, y]) => {
+      const id = "__browsermcp_cursor";
+      let host = document.getElementById(id);
+      if (!host?.hasAttribute("data-cursor-dom")) {
+        const previous = host;
+        host = document.createElement("browsermcp-cursor");
+        host.id = id;
+        host.setAttribute("aria-hidden", "true");
+        host.setAttribute("data-cursor-dom", "");
+        host.style.cssText =
+          "position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none;transition:none;";
         host.style.transform = `translate(${x}px, ${y}px)`;
-      },
-      [x, y],
-    )
-    .catch(() => {});
+        // Build the overlay without HTML or stylesheet text that a site can expose.
+        const svg = "http://www.w3.org/2000/svg";
+        const arrow = document.createElementNS(svg, "svg");
+        arrow.setAttribute("width", "30");
+        arrow.setAttribute("height", "36");
+        arrow.setAttribute("viewBox", "0 0 20 24");
+        arrow.style.cssText =
+          "position:absolute;left:-3px;top:-3px;filter:drop-shadow(0 2px 3px rgba(0,0,0,.45)) drop-shadow(0 0 6px rgba(37,99,235,.9));";
+        const path = document.createElementNS(svg, "path");
+        path.setAttribute(
+          "d",
+          "M1 1 L1 19 L6 14.5 L9.5 22 L12.5 20.7 L9 13.3 L15.5 13 Z",
+        );
+        path.setAttribute("fill", "#2563eb");
+        path.setAttribute("stroke", "#fff");
+        path.setAttribute("stroke-width", "1.6");
+        path.setAttribute("stroke-linejoin", "round");
+        arrow.appendChild(path);
+
+        const label = document.createElement("div");
+        label.textContent = "Browser MCP";
+        label.style.cssText =
+          "position:absolute;left:22px;top:26px;padding:3px 9px;border-radius:999px;background:#2563eb;color:#fff;font:600 12px/16px system-ui,-apple-system,sans-serif;white-space:nowrap;border:1.5px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35);";
+        host.attachShadow({ mode: "closed" }).append(arrow, label);
+        previous?.remove();
+        document.documentElement.appendChild(host);
+      }
+      host.style.transform = `translate(${x}px, ${y}px)`;
+    },
+    [x, y],
+  ).catch(() => {});
 }
 
 export async function setCursorHidden(page: Page, hidden: boolean) {
-  await page
-    .evaluate((hidden) => {
+  await pageDom(
+    page,
+    (hidden) => {
       const host = document.getElementById("__browsermcp_cursor");
       if (host) host.style.visibility = hidden ? "hidden" : "visible";
-    }, hidden)
-    .catch(() => {});
+    },
+    hidden,
+  ).catch(() => {});
 }
 
 /**
@@ -430,9 +463,9 @@ export async function waitForLoad(
     .then(() => (loaded = true))
     .catch(() => {});
   while (!loaded && Date.now() < deadline) {
-    const state = await page
-      .evaluate(() => document.readyState)
-      .catch(() => "loading");
+    const state = await pageDom(page, () => document.readyState).catch(
+      () => "loading",
+    );
     if (state === "complete") return true;
     await Promise.race([event, sleep(100)]);
   }
@@ -451,6 +484,7 @@ const NAVIGATION_LOAD_MS = 10_000;
 export async function withSettle<T>(
   page: Page,
   action: () => Promise<T>,
+  localButton?: PointerTarget,
 ): Promise<{ result: T; loadTimedOut: boolean }> {
   let navigation: Request | null = null;
   let navigationEnded = false;
@@ -473,7 +507,19 @@ export async function withSettle<T>(
   page.on("framenavigated", onNavigated);
   try {
     const result = await action();
-    const startBy = Date.now() + NAVIGATION_START_MS;
+    // A plain button that has already updated its own label acknowledged the
+    // input. Links, form submissions and unchanged controls retain the full wait.
+    const acknowledged =
+      !navigation &&
+      !committed &&
+      localButton?.localLabel !== undefined &&
+      (await elementDom(
+        localButton.handle,
+        ([el, previous]) =>
+          el.isConnected && el.textContent?.slice(0, 128) !== previous,
+        localButton.localLabel,
+      ).catch(() => false));
+    const startBy = Date.now() + (acknowledged ? 100 : NAVIGATION_START_MS);
     while (!navigation && !committed && Date.now() < startBy) await sleep(25);
     let loadTimedOut = false;
     if (navigation || committed) {

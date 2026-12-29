@@ -109,6 +109,44 @@ describe("the connection to the daemon", () => {
     expect(rounds()).toBe(6);
   });
 
+  it("retries a stalled WebSocket upgrade and can connect on the next attempt", async () => {
+    const { connection } = setup({ 9010: "daemon" });
+    connection.ensureRunning();
+    await vi.advanceTimersByTimeAsync(0);
+    const stalled = FakeWebSocket.latest("9010")!;
+
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(stalled.readyState).toBe(FakeWebSocket.CONNECTING);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stalled.readyState).toBe(FakeWebSocket.CLOSED);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    const retry = FakeWebSocket.latest("9010")!;
+    expect(retry).not.toBe(stalled);
+    retry.open();
+    await vi.advanceTimersByTimeAsync(0);
+    await welcome(retry, await createDaemonKey());
+    await vi.waitFor(() => expect(connection.isWelcomed).toBe(true));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(retry.readyState).toBe(FakeWebSocket.OPEN);
+    connection.stop();
+  });
+
+  it("the watchdog recovers a stalled upgrade after timers were suspended", async () => {
+    const { connection } = setup({ 9010: "daemon" });
+    connection.ensureRunning();
+    await vi.advanceTimersByTimeAsync(0);
+    const stalled = FakeWebSocket.latest("9010")!;
+
+    vi.setSystemTime(Date.now() + 10_001);
+    connection.watchdog();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stalled.readyState).toBe(FakeWebSocket.CLOSED);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(FakeWebSocket.latest("9010")).not.toBe(stalled);
+    connection.stop();
+  });
+
   it("connects to the first port with a daemon, and a port set in storage replaces the list", async () => {
     const { connection, fetch } = setup({ 9011: "daemon", 9012: "daemon" });
     connection.ensureRunning();

@@ -52,6 +52,8 @@ import {
 import type { Capability, SessionIO } from "@/contracts";
 import type { NativeFedcm } from "@/relay/native-fedcm";
 
+import { pageDom, elementDom } from "./browser-dom";
+
 /** What a command can do, provided by the engine for one step */
 export interface StepContext {
   args: ParsedArgs;
@@ -161,8 +163,9 @@ async function settled(
   ctx: StepContext,
   page: Page,
   action: () => Promise<unknown>,
+  localButton?: Awaited<ReturnType<typeof preparePointer>>,
 ) {
-  const { loadTimedOut } = await withSettle(page, action);
+  const { loadTimedOut } = await withSettle(page, action, localButton);
   if (loadTimedOut) ctx.note("the page is still loading");
 }
 
@@ -341,7 +344,7 @@ async function screenshot(ctx: StepContext) {
   };
   if (t) {
     const locator = await resolveOne(page, t);
-    await locator.evaluate((el) => {
+    await elementDom(locator, ([el]) => {
       const box = el.getBoundingClientRect();
       if (box.bottom < 0 || box.top > innerHeight) {
         el.scrollIntoView({ block: "center", behavior: "instant" });
@@ -349,7 +352,7 @@ async function screenshot(ctx: StepContext) {
     });
     const box = await locator.boundingBox();
     if (!box) throw new StepError(`${t.source} isn't visible`);
-    const scroll = await page.evaluate(() => ({ x: scrollX, y: scrollY }));
+    const scroll = await pageDom(page, () => ({ x: scrollX, y: scrollY }));
     clip = {
       x: box.x + scroll.x,
       y: box.y + scroll.y,
@@ -370,8 +373,8 @@ async function screenshot(ctx: StepContext) {
   await setCursorHidden(page, true);
   let data: Buffer;
   try {
-    const capture = cdp.send("Page.captureScreenshot", {
-      format: "jpeg",
+    const captureOptions = {
+      format: "jpeg" as const,
       quality: 80,
       clip: { ...clip, scale: scale * geometry.scale },
       fromSurface: true,
@@ -383,6 +386,21 @@ async function screenshot(ctx: StepContext) {
         clip.y < geometry.pageY ||
         clip.x + clip.width > geometry.pageX + geometry.width ||
         clip.y + clip.height > geometry.pageY + geometry.height,
+    };
+    const capture = cdp.send("Page.captureScreenshot", captureOptions);
+    let fallbackTimer: NodeJS.Timeout | undefined;
+    // An inactive tab may stop producing compositor frames. Request a fresh
+    // surface only for a stalled viewport capture, without activating the window.
+    const freshSurface = new Promise<{ data: string }>((resolve, reject) => {
+      if (captureOptions.captureBeyondViewport) return;
+      fallbackTimer = setTimeout(() => {
+        cdp
+          .send("Page.captureScreenshot", {
+            ...captureOptions,
+            captureBeyondViewport: true,
+          })
+          .then(resolve, reject);
+      }, 650);
     });
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<never>((_, reject) => {
@@ -393,7 +411,7 @@ async function screenshot(ctx: StepContext) {
     });
     try {
       data = Buffer.from(
-        (await Promise.race([capture, timeout])).data,
+        (await Promise.race([capture, freshSurface, timeout])).data,
         "base64",
       );
     } catch (error) {
@@ -405,6 +423,7 @@ async function screenshot(ctx: StepContext) {
       );
     } finally {
       clearTimeout(timer);
+      clearTimeout(fallbackTimer);
     }
   } finally {
     await setCursorHidden(page, false);
@@ -412,7 +431,7 @@ async function screenshot(ctx: StepContext) {
     // that scale above; restore it before validating or dispatching input.
     if (
       geometry.scale !== 1 &&
-      (await page.evaluate(() => visualViewport?.scale)) === 1
+      (await pageDom(page, () => visualViewport?.scale)) === 1
     ) {
       await cdp.send("Emulation.setPageScaleFactor", {
         pageScaleFactor: geometry.scale,
@@ -682,12 +701,16 @@ export const COMMANDS: CommandDef[] = [
               return name as (typeof MODIFIERS)[number];
             })
           : undefined;
-      await settled(ctx, page, () =>
-        click(page, point, {
-          button: button as "left" | undefined,
-          clickCount: ctx.args.flags.double ? 2 : 1,
-          modifiers,
-        }),
+      await settled(
+        ctx,
+        page,
+        () =>
+          click(page, point, {
+            button: button as "left" | undefined,
+            clickCount: ctx.args.flags.double ? 2 : 1,
+            modifiers,
+          }),
+        point,
       );
     },
   },
@@ -792,14 +815,61 @@ export const COMMANDS: CommandDef[] = [
         });
         return;
       }
-      // Adapted from Microsoft Playwright's tools/backend/files.ts (Apache-2.0).
-      // Keep session file I/O and ownership rather than passing arbitrary host paths.
-      await settled(ctx, page, () =>
-        locator.drop(
-          { ...(files.length ? { files } : {}), ...(data ? { data } : {}) },
-          { timeout: ACTION_TIMEOUT_MS },
-        ),
-      );
+      // Dispatch once in the target frame. Only session-read bytes cross into the DOM.
+      const point = await preparePointer(locator, t.source);
+      try {
+        await settled(ctx, page, () =>
+          elementDom(
+            point.handle,
+            ([node, payload]) => {
+              const dt = new DataTransfer();
+              for (const file of payload.files) {
+                const bytes = Uint8Array.from(atob(file.content), (c) =>
+                  c.charCodeAt(0),
+                );
+                dt.items.add(
+                  new File([bytes], file.name, { type: file.mimeType }),
+                );
+              }
+              for (const [type, value] of payload.items)
+                dt.setData(type, value);
+              const rect = node.getBoundingClientRect();
+              const clientX =
+                (Math.max(0, rect.left) + Math.min(innerWidth, rect.right)) / 2;
+              const clientY =
+                (Math.max(0, rect.top) + Math.min(innerHeight, rect.bottom)) /
+                2;
+              const emit = (type: string) =>
+                node.dispatchEvent(
+                  new DragEvent(type, {
+                    bubbles: true,
+                    cancelable: true,
+                    composed: true,
+                    dataTransfer: dt,
+                    clientX,
+                    clientY,
+                  }),
+                );
+              if (!node.isConnected) throw Error("Drop target detached");
+              emit("dragenter");
+              if (emit("dragover"))
+                throw Error("Target did not accept dragover");
+              if (!node.isConnected) throw Error("Drop target detached");
+              emit("drop");
+            },
+            {
+              files: files.map(({ name, mimeType, buffer }) => ({
+                name,
+                mimeType,
+                content: buffer.toString("base64"),
+              })),
+              items: Object.entries(data ?? {}),
+            },
+          ),
+        );
+      } finally {
+        await point.handle.dispose();
+      }
     },
   },
   {
@@ -825,8 +895,9 @@ export const COMMANDS: CommandDef[] = [
         }
         const locator = await resolveOne(page, parseTarget(first.text));
         await hiddenTabs.ensureVisible(page);
-        await locator.evaluate(
-          (el) => el.scrollIntoView({ block: "center", behavior: "instant" }),
+        await elementDom(
+          locator,
+          ([el]) => el.scrollIntoView({ block: "center", behavior: "instant" }),
           undefined,
           { timeout: ACTION_TIMEOUT_MS },
         );
@@ -846,8 +917,9 @@ export const COMMANDS: CommandDef[] = [
           ? await resolveOne(page, parseTarget(inFlag))
           : page.locator(":root");
       await hiddenTabs.ensureVisible(page);
-      const { top, max, inner } = await area.evaluate(
-        (el, [direction, px, isPage]) => {
+      const { top, max, inner } = await elementDom(
+        area,
+        ([el, [direction, px, isPage]]) => {
           const root = document.scrollingElement ?? document.documentElement;
           const scrolls = (node: Element) =>
             /auto|scroll|overlay/.test(getComputedStyle(node).overflowY) &&
@@ -954,7 +1026,7 @@ export const COMMANDS: CommandDef[] = [
     async run(ctx) {
       const page = await ctx.page();
       const text = positional(ctx.args, 0, '"<text>"');
-      const focused = await page.evaluate(() => {
+      const focused = await pageDom(page, () => {
         let el = document.activeElement;
         while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
         return !!el && el !== document.body;
@@ -1043,8 +1115,9 @@ export const COMMANDS: CommandDef[] = [
         }
       }
       const locator = await resolveOne(page, t);
-      const isFileInput = await locator.evaluate(
-        (el) => el instanceof HTMLInputElement && el.type === "file",
+      const isFileInput = await elementDom(
+        locator,
+        ([el]) => el instanceof HTMLInputElement && el.type === "file",
         undefined,
         { timeout: ACTION_TIMEOUT_MS },
       );
@@ -1057,13 +1130,14 @@ export const COMMANDS: CommandDef[] = [
       });
       chooser.catch(() => {});
       await click(page, await preparePointer(locator, t.source));
-      try {
-        await (await chooser).setFiles(files);
-      } catch {
+      const opened = await chooser.catch(() => {
         throw new StepError(
           `Clicking ${t.source} didn't open a file chooser. Target the <input type=file>`,
         );
-      }
+      });
+      if (files.length > 1 && !opened.isMultiple())
+        throw new StepError("This file chooser accepts only one file");
+      await opened.setFiles(files, { timeout: ACTION_TIMEOUT_MS });
     },
   },
   {

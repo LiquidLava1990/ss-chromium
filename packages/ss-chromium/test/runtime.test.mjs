@@ -91,6 +91,22 @@ describe("browser process matching", () => {
     );
     assert.deepEqual(found, { browserPid: 1, debugPort: 9333 });
   });
+  it("matches a Linux profile with spaces without adopting its prefix", () => {
+    const argv = [
+      config.executable,
+      "--user-data-dir=/state/profile one",
+      "--remote-debugging-port=9333",
+    ];
+    const processes = parsePosixProcesses(
+      "1 " + argv.join(" "),
+      config.executable,
+    );
+    assert.equal(matchingBrowser(processes, config), null);
+    assert.deepEqual(
+      matchingBrowser(processes, { ...config, profile: "/state/profile one" }),
+      { browserPid: 1, debugPort: 9333 },
+    );
+  });
   it("ignores other profiles and executables", () => {
     const other = {
       ...browser(3),
