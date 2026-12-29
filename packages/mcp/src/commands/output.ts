@@ -36,6 +36,11 @@ export function cap(
   if (text.length <= max) return text;
   let cut = text.lastIndexOf("\n", max);
   if (cut < max * 0.8) cut = max;
+  if (
+    /[\uD800-\uDBFF]/.test(text[cut - 1]) &&
+    /[\uDC00-\uDFFF]/.test(text[cut])
+  )
+    cut--;
   const all =
     max >= READ_CAP_MAX
       ? ""
@@ -48,16 +53,26 @@ export function cap(
 /** Keeps the end of a log (the newest entries) when it's over `max` */
 export function capTail(text: string, max: number): string {
   if (text.length <= max) return text;
-  let start = text.indexOf("\n", text.length - max);
-  if (start < 0) start = text.length - max;
-  return `… ${start} earlier characters cut; add --filter or raise --max\n${text.slice(start + 1)}`;
+  const offset = text.length - max;
+  const nextLine = text.indexOf("\n", offset);
+  // Keep the newest text even when a log ends with a newline.
+  let start =
+    nextLine >= 0 && nextLine + 1 < text.length ? nextLine + 1 : offset;
+  if (text[offset - 1] === "\n") start = offset;
+  if (
+    /[\uDC00-\uDFFF]/.test(text[start]) &&
+    /[\uD800-\uDBFF]/.test(text[start - 1])
+  )
+    start++;
+  return `… ${start} earlier characters cut; add --filter or raise --max\n${text.slice(start)}`;
 }
 
 /** Turns a Playwright error into one line for the model, without its call log */
 export function errorMessage(error: unknown): string {
   if (error instanceof StepError) return error.message;
   const raw = error instanceof Error ? error.message : String(error);
-  let message = raw.split("\n")[0];
+  const newline = raw.search(/[\r\n]/);
+  let message = newline < 0 ? raw : raw.slice(0, newline);
   message = message.replace(
     /^(page|locator|frame|elementHandle|keyboard|mouse|browserContext|cdpSession)\.\w+: /,
     "",

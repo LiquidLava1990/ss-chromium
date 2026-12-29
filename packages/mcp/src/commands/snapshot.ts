@@ -40,14 +40,16 @@ export async function takeSnapshot(page: Page): Promise<AriaNode[]> {
   const prefix = /^(f\d+)e\d+$/.exec(nodes[0]?.ref ?? "")?.[1] ?? "";
   mainPrefixes.set(page, prefix);
   if (prefix) {
-    const strip = (list: AriaNode[]) => {
+    const refPrefix = `${prefix}e`;
+    const stack = [nodes];
+    while (stack.length) {
+      const list = stack.pop()!;
       for (const node of list) {
-        if (node.ref?.startsWith(`${prefix}e`))
+        if (node.ref?.startsWith(refPrefix))
           node.ref = node.ref.slice(prefix.length);
-        strip(node.children ?? []);
+        if (node.children?.length) stack.push(node.children);
       }
-    };
-    strip(nodes);
+    }
   }
   return nodes;
 }
@@ -121,40 +123,69 @@ function isKept(node: AriaNode): boolean {
 /** `-i`: drops what isn't kept and unnamed wrappers, keeping the ancestors of kept nodes */
 export function interactiveOnly(nodes: AriaNode[]): AriaNode[] {
   const out: AriaNode[] = [];
-  for (const node of nodes) {
-    if (node.role === "text") continue;
-    const children = interactiveOnly(node.children ?? []);
-    const kept = isKept(node);
-    if (!kept && children.length === 0) continue;
-    const wrapper =
-      !node.name &&
-      (LAYOUT.has(node.role) ||
-        CELLS.has(node.role) ||
-        (GROUPS.has(node.role) && children.length === 1));
-    if (!kept && wrapper) {
-      out.push(...children);
+  const stack: {
+    nodes: AriaNode[];
+    index: number;
+    out: AriaNode[];
+    node?: AriaNode;
+  }[] = [{ nodes, index: 0, out }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.index === frame.nodes.length) {
+      stack.pop();
+      if (frame.node)
+        appendInteractive(frame.node, frame.out, stack[stack.length - 1].out);
       continue;
     }
-    // Ancestors keep their role and name, not their text
-    const { text, ...rest } = node;
-    out.push({
-      ...rest,
-      ...(kept ? { text } : {}),
-      name: kept ? node.name : truncate(node.name, 80),
-      children,
-    });
+    const node = frame.nodes[frame.index++];
+    if (node.role === "text") continue;
+    if (node.children?.length)
+      stack.push({ nodes: node.children, index: 0, out: [], node });
+    else appendInteractive(node, [], frame.out);
   }
   return out;
+}
+
+function appendInteractive(
+  node: AriaNode,
+  children: AriaNode[],
+  out: AriaNode[],
+) {
+  const kept = isKept(node);
+  if (!kept && children.length === 0) return;
+  const wrapper =
+    !node.name &&
+    (LAYOUT.has(node.role) ||
+      CELLS.has(node.role) ||
+      (GROUPS.has(node.role) && children.length === 1));
+  if (!kept && wrapper) {
+    for (const child of children) out.push(child);
+    return;
+  }
+  // Ancestors keep their role and name, not their text.
+  const { text, ...rest } = node;
+  out.push({
+    ...rest,
+    ...(kept ? { text } : {}),
+    name: kept ? node.name : truncate(node.name, 80),
+    children,
+  });
 }
 
 export function findByRef(
   nodes: AriaNode[],
   ref: string,
 ): AriaNode | undefined {
-  for (const node of nodes) {
+  const stack = [{ nodes, index: 0 }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.index === frame.nodes.length) {
+      stack.pop();
+      continue;
+    }
+    const node = frame.nodes[frame.index++];
     if (node.ref === ref) return node;
-    const found = findByRef(node.children ?? [], ref);
-    if (found) return found;
+    if (node.children?.length) stack.push({ nodes: node.children, index: 0 });
   }
 }
 
@@ -181,17 +212,28 @@ export function nodeLine(node: AriaNode): string {
 /** Renders nodes as `- role "name" [ref=e1]: text` lines, two spaces per level. Nodes below `depth` are cut, marked with `…` */
 export function render(nodes: AriaNode[], depth = Infinity): string {
   const lines: string[] = [];
-  const walk = (list: AriaNode[], level: number) => {
-    for (const node of list) {
-      const children = node.children ?? [];
-      const cut = level + 1 >= depth && children.length > 0;
-      lines.push(
-        `${"  ".repeat(level)}- ${nodeLine(node)}${cut ? " …" : children.length ? ":" : ""}`,
-      );
-      if (!cut) walk(children, level + 1);
+  const stack = [{ nodes, index: 0, level: 0, indent: "" }];
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.index === frame.nodes.length) {
+      stack.pop();
+      continue;
     }
-  };
-  walk(nodes, 0);
+    const node = frame.nodes[frame.index++];
+    const children = node.children;
+    const hasChildren = !!children?.length;
+    const cut = frame.level + 1 >= depth && hasChildren;
+    lines.push(
+      `${frame.indent}- ${nodeLine(node)}${cut ? " …" : hasChildren ? ":" : ""}`,
+    );
+    if (!cut && hasChildren)
+      stack.push({
+        nodes: children,
+        index: 0,
+        level: frame.level + 1,
+        indent: `${frame.indent}  `,
+      });
+  }
   return lines.join("\n");
 }
 
@@ -199,33 +241,47 @@ export function render(nodes: AriaNode[], depth = Infinity): string {
 export function find(nodes: AriaNode[], query: string): string[] {
   const needle = query.toLowerCase();
   const matches: string[] = [];
-  const walk = (list: AriaNode[], path: string[]) => {
-    for (const node of list) {
-      const own = [node.name, node.text, node.url]
-        .filter(Boolean)
-        .some((value) => String(value).toLowerCase().includes(needle));
-      const children = node.children ?? [];
+  const path: string[] = [];
+  const stack = [{ nodes, index: 0, pathLength: 0 }];
+  const contains = (value: string | undefined) =>
+    !!value && String(value).toLowerCase().includes(needle);
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.index === frame.nodes.length) {
+      path.length = frame.pathLength;
+      stack.pop();
+      continue;
+    }
+    const node = frame.nodes[frame.index++];
+    const children = node.children;
+    if (node.role !== "text") {
+      const own =
+        contains(node.name) || contains(node.text) || contains(node.url);
       // A text fragment that matches shows as part of its parent's line
-      const textChildMatch = children.some(
+      const textChildMatch = children?.some(
         (child) =>
           child.role === "text" &&
           (child.text ?? "").toLowerCase().includes(needle),
       );
-      if (node.role !== "text" && (own || textChildMatch)) {
-        const text = textChildMatch
-          ? children
-              .filter((child) => child.role === "text")
-              .map((child) => child.text)
-              .join(" ")
-          : undefined;
+      if (own || textChildMatch) {
+        const text =
+          children && textChildMatch && !node.text
+            ? children
+                .filter((child) => child.role === "text")
+                .map((child) => child.text)
+                .join(" ")
+            : undefined;
         const line = nodeLine(text && !node.text ? { ...node, text } : node);
         matches.push(path.length ? `${path.join(" > ")} > ${line}` : line);
       }
-      const label = pathLabel(node);
-      walk(children, label ? [...path, label] : path);
     }
-  };
-  walk(nodes, []);
+    if (children?.length) {
+      const pathLength = path.length;
+      const label = pathLabel(node);
+      if (label) path.push(label);
+      stack.push({ nodes: children, index: 0, pathLength });
+    }
+  }
   return matches;
 }
 

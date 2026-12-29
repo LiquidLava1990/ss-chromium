@@ -23,21 +23,24 @@ export class ParseError extends Error {}
 
 /** Splits the tool's input into command lines. Accepts one string (lines separated by newlines) or an array of lines */
 export function parseCommands(input: string | string[]): CommandLine[] {
-  const lines = (Array.isArray(input) ? input : [input]).flatMap((entry) =>
-    entry.split(/\r?\n/),
-  );
   const commands: CommandLine[] = [];
-  for (const raw of lines) {
-    const source = raw.trim();
-    if (!source || source.startsWith("#")) continue;
-    commands.push({ step: commands.length + 1, source });
+  for (const entry of Array.isArray(input) ? input : [input]) {
+    for (const raw of entry.split(/\r\n?|\n/)) {
+      const source = raw.trim();
+      if (!source || source.startsWith("#")) continue;
+      commands.push({ step: commands.length + 1, source });
+    }
   }
   return commands;
 }
 
 /** The line's first word: the command's name, found without tokenizing the rest */
 export function commandName(source: string): string {
-  return source.split(/\s/, 1)[0] ?? "";
+  let start = 0;
+  while (start < source.length && /\s/.test(source[start])) start++;
+  let end = start;
+  while (end < source.length && !/\s/.test(source[end])) end++;
+  return source.slice(start, end);
 }
 
 const CLOSERS: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
@@ -69,6 +72,10 @@ export function tokenize(line: string): Token[] {
       } else if (stack.length > 0 && ch === stack.at(-1)) {
         stack.pop();
         i++;
+      } else if (stack.length > 0 && (ch === ")" || ch === "]" || ch === "}")) {
+        throw new ParseError(
+          `Mismatched bracket at column ${i + 1}: expected ${stack.at(-1)}`,
+        );
       } else if (stack.length > 0 && (ch === "'" || ch === '"' || ch === "`")) {
         i = scanQuoted(line, i, ch);
       } else if (stack.length > 0 && ch === "/" && isRegexStart(line, i)) {
@@ -88,12 +95,19 @@ export function tokenize(line: string): Token[] {
   return tokens;
 }
 
-/** Returns the index after the closing quote, skipping backslash escapes */
+/** Returns the index after the closing quote, skipping escapes and regex character classes */
 function scanQuoted(line: string, start: number, quote: string): number {
   let i = start + 1;
+  let inCharacterClass = false;
   while (i < line.length) {
     if (line[i] === "\\") i += 2;
-    else if (line[i] === quote) return i + 1;
+    else if (quote === "/" && line[i] === "[" && !inCharacterClass) {
+      inCharacterClass = true;
+      i++;
+    } else if (quote === "/" && line[i] === "]" && inCharacterClass) {
+      inCharacterClass = false;
+      i++;
+    } else if (line[i] === quote && !inCharacterClass) return i + 1;
     else i++;
   }
   throw new ParseError(
@@ -131,7 +145,9 @@ function unquote(
 }
 
 function isRegexStart(line: string, i: number): boolean {
-  const before = line.slice(0, i).trimEnd().at(-1);
+  let previous = i - 1;
+  while (previous >= 0 && /\s/.test(line[previous])) previous--;
+  const before = line[previous];
   return before === "(" || before === "," || before === ":";
 }
 
@@ -143,6 +159,10 @@ export type ParsedArgs = {
 /** Which flags a command takes: `true` for a flag with a value (`--max 500`), `false` for a switch (`--submit`) */
 export type FlagSpec = Record<string, boolean>;
 
+function isFlagToken(token: Token): boolean {
+  return !token.quoted && /^(--[a-z][a-z-]*|-[a-z])$/.test(token.text);
+}
+
 /** Splits tokens into positional arguments and flags. Quoted tokens are always positional */
 export function parseArgs(
   command: string,
@@ -153,9 +173,7 @@ export function parseArgs(
   const flags: Record<string, string | true> = {};
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
-    const isFlag =
-      !token.quoted && /^(--[a-z][a-z-]*|-[a-z])$/.test(token.text);
-    if (!isFlag) {
+    if (!isFlagToken(token)) {
       positional.push(token);
       continue;
     }
@@ -167,7 +185,9 @@ export function parseArgs(
     }
     if (spec[name]) {
       const value = tokens[i + 1];
-      if (!value) throw new ParseError(`${token.text} needs a value`);
+      if (!value || isFlagToken(value)) {
+        throw new ParseError(`${token.text} needs a value`);
+      }
       flags[name] = value.text;
       i++;
     } else {

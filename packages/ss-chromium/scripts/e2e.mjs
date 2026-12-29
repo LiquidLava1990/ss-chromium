@@ -7,6 +7,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   existsSync,
+  mkdirSync,
+  writeFileSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -16,6 +18,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { statePaths } from "../lib/paths.mjs";
+import { freePort } from "../lib/session.mjs";
 
 const here = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cli = path.join(here, "bin", "ss-chromium.mjs");
@@ -40,6 +45,9 @@ const text = (result) =>
   result.content.map((part) => part.text ?? "").join("\n");
 
 async function main() {
+  const paths = statePaths(home);
+  mkdirSync(paths.daemon, { recursive: true });
+  writeFileSync(paths.bridge, JSON.stringify({ port: await freePort() }));
   const site = createServer((_, response) => {
     response.setHeader("Content-Type", "text/html");
     response.end(PAGE);

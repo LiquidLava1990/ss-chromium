@@ -478,7 +478,7 @@ get text #out`,
       );
       const absolute = await call(
         alpha,
-        `upload #file ${path.join(rootsDir, "notes.txt")}\nget text #out`,
+        `upload #file ${JSON.stringify(path.join(rootsDir, "notes.txt"))}\nget text #out`,
       );
       expect(
         !absolute.isError && absolute.text.includes("notes.txt 26"),
@@ -488,7 +488,7 @@ get text #out`,
       await activateTab(alphaTab);
       const shotElsewhere = await retryCall(
         alpha,
-        `screenshot --path ${path.join(tempRoot, "x.jpg")}`,
+        `screenshot --path ${JSON.stringify(path.join(tempRoot, "x.jpg"))}`,
         10_000,
         (result) =>
           !result.isError ||

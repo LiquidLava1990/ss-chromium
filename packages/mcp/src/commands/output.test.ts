@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import { cap, READ_CAP, READ_CAP_MAX, readCap } from "@/commands/output";
+import {
+  cap,
+  capTail,
+  errorMessage,
+  READ_CAP,
+  READ_CAP_MAX,
+  readCap,
+} from "@/commands/output";
 
 describe("readCap", () => {
   it("takes a number, all, or nothing", () => {
@@ -31,5 +38,29 @@ describe("cap", () => {
     expect(cap(lines(1000), READ_CAP_MAX, "narrow it")).toMatch(
       /characters: narrow it$/,
     );
+  });
+});
+
+describe("read boundaries", () => {
+  it("keeps the full requested tail of a single line", () => {
+    expect(capTail("abcdef", 3)).toMatch(/^… 3 earlier.*\ndef$/);
+  });
+  it("keeps complete lines already aligned with the limit", () => {
+    expect(capTail("old\nabc\ndef", 7)).toMatch(/\nabc\ndef$/);
+    expect(capTail("old\nabc\ndef", 6)).toMatch(/^… 8 earlier.*\ndef$/);
+  });
+  it("does not discard the final line of a newline terminated log", () => {
+    expect(capTail("abcdef\n", 4)).toMatch(/\ndef\n$/);
+  });
+  it("avoids split Unicode pairs at either boundary", () => {
+    expect(cap("a😀bc", 2)).toContain("a\n… cut at 1");
+    expect(capTail("a😀bc", 3)).toMatch(/\nbc$/);
+  });
+  it("extracts the first diagnostic from any line ending", () => {
+    for (const sep of ["\r", "\r\n", "\n"]) {
+      expect(
+        errorMessage(new Error("page.click: stopped" + sep + "details")),
+      ).toBe("stopped");
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  commandName,
   parseArgs,
   parseCommands,
   ParseError,
@@ -28,6 +29,28 @@ describe("parseCommands", () => {
     expect(
       parseCommands(["goto a", "click e1\npress Enter"]).map((l) => l.source),
     ).toEqual(["goto a", "click e1", "press Enter"]);
+  });
+
+  it("handles mixed LF, CRLF and CR lines without losing step order", () => {
+    expect(
+      parseCommands(["\r# setup\rgoto a\r\n", "\n click e1\rpress Enter\n"]),
+    ).toEqual([
+      { step: 1, source: "goto a" },
+      { step: 2, source: "click e1" },
+      { step: 3, source: "press Enter" },
+    ]);
+    expect(parseCommands([])).toEqual([]);
+    expect(parseCommands(["\r\n", " # comment\r"])).toEqual([]);
+  });
+});
+
+describe("commandName", () => {
+  it("finds the first word after whitespace and handles empty input", () => {
+    expect(commandName(" \t eval\tcode")).toBe("eval");
+    expect(commandName("\u00a0snapshot -i")).toBe("snapshot");
+    expect(commandName("click")).toBe("click");
+    expect(commandName(" \t")).toBe("");
+    expect(commandName("")).toBe("");
   });
 });
 
@@ -73,6 +96,38 @@ describe("tokenize", () => {
     expect(() => tokenize(`fill e1 "abc`)).toThrow(/Missing closing/);
   });
 
+  it("rejects mismatched nested closers even when they later balance", () => {
+    expect(() => tokenize("click locator([)] )")).toThrow(
+      "Mismatched bracket at column 16: expected ]",
+    );
+    expect(() => tokenize('cdp Method {"items": [}]}')).toThrow(ParseError);
+    expect(texts('cdp Method {"items": [{"value": 1}]}')).toEqual([
+      "cdp",
+      "Method",
+      '{"items": [{"value": 1}]}',
+    ]);
+  });
+
+  it("keeps slashes inside regex character classes within the locator", () => {
+    for (const expression of [
+      "getByText(/[a/b ]/i)",
+      'getByText(/[/"]/)',
+      String.raw`getByText(/[\]/ )]/)`,
+      String.raw`getByText(/a\/b/)`,
+      "getByText(/[/]/).filter({ hasText: /[x/y]/ })",
+      "getByText(  /[/]/).filter({ hasText:    /[x/y]/ })",
+    ]) {
+      expect(texts(`click ${expression} --force`)).toEqual([
+        "click",
+        expression,
+        "--force",
+      ]);
+    }
+    expect(() => tokenize("click getByText(/[abc/)")).toThrow(
+      "Missing closing /",
+    );
+  });
+
   it("gives a column, never the text, in errors", () => {
     expect(() => tokenize(`fill e1 "hunt\\er2"`)).toThrow(
       "Bad escaping in the quoted argument at column 9",
@@ -109,6 +164,13 @@ describe("tokenize", () => {
     ]);
     expect(texts(`type 'it\\'s "fine"\\n'`)).toEqual(["type", `it's "fine"\n`]);
   });
+
+  it("preserves eval escapes after leading whitespace", () => {
+    expect(texts(" \t" + String.raw`eval "() => /\d/.source"`)).toEqual([
+      "eval",
+      String.raw`() => /\d/.source`,
+    ]);
+  });
 });
 
 describe("parseArgs", () => {
@@ -133,5 +195,28 @@ describe("parseArgs", () => {
     expect(() => parseArgs("click", tokenize("e1 --force"), {})).toThrow(
       "click has no --force flag. Run `help click`",
     );
+  });
+
+  it("rejects another unquoted flag in place of a required value", () => {
+    for (const input of ["--depth", "--depth -i", "--depth --unknown"]) {
+      expect(() =>
+        parseArgs("snapshot", tokenize(input), {
+          depth: true,
+          i: false,
+        }),
+      ).toThrow("--depth needs a value");
+    }
+  });
+
+  it("accepts quoted flag-shaped values, empty values and negative numbers", () => {
+    for (const [input, expected] of [
+      ['--text "--submit"', "--submit"],
+      ['--text ""', ""],
+      ["--text -1", "-1"],
+    ]) {
+      expect(parseArgs("find", tokenize(input), { text: true }).flags).toEqual({
+        text: expected,
+      });
+    }
   });
 });
