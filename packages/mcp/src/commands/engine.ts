@@ -489,6 +489,7 @@ class Engine implements CommandEngine {
     run: (ctx: StepContext) => Promise<void>,
     timeoutMs: number,
   ): Promise<Dialog | null> {
+    const controller = new AbortController();
     let stop = false;
     let timer: NodeJS.Timeout | undefined;
     try {
@@ -506,6 +507,7 @@ class Engine implements CommandEngine {
         }
         return null;
       })();
+      ctx.signal = controller.signal;
       const step = run(ctx).then(() => null);
       // The race below reports its rejection; this keeps an abandoned step's later one from going unhandled
       step.catch(() => {});
@@ -532,6 +534,7 @@ class Engine implements CommandEngine {
       }
       return winner;
     } finally {
+      controller.abort();
       stop = true;
       clearTimeout(timer);
       if (tabId !== null) {

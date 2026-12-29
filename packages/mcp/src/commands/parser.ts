@@ -56,6 +56,11 @@ export function tokenize(line: string): Token[] {
     }
     if (line[i] === '"' || line[i] === "'") {
       const end = scanQuoted(line, i, line[i]);
+      if (end < line.length && !/\s/.test(line[end])) {
+        throw new ParseError(
+          `Expected whitespace after the quoted argument at column ${end + 1}`,
+        );
+      }
       tokens.push({ text: unquote(line, i, end, verbatim), quoted: true });
       i = end;
       continue;
@@ -160,6 +165,10 @@ export type ParsedArgs = {
 export type FlagSpec = Record<string, boolean>;
 
 function isFlagToken(token: Token): boolean {
+  if (!token.quoted && /^--[a-z][a-z-]*=/i.test(token.text))
+    throw new ParseError(
+      "Separate the flag and its value with a space, or quote literal text",
+    );
   return !token.quoted && /^(--[a-z][a-z-]*|-[a-z])$/.test(token.text);
 }
 
@@ -178,7 +187,7 @@ export function parseArgs(
       continue;
     }
     const name = token.text.replace(/^-+/, "");
-    if (!(name in spec)) {
+    if (!Object.hasOwn(spec, name)) {
       throw new ParseError(
         `${command} has no ${token.text} flag. Run \`help ${command}\``,
       );

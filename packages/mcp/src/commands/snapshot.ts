@@ -32,11 +32,17 @@ export function shortRef(page: Page, ref: string): string {
     : ref;
 }
 
-export async function takeSnapshot(page: Page): Promise<AriaNode[]> {
+export async function takeSnapshot(
+  page: Page,
+  signal?: AbortSignal,
+): Promise<AriaNode[]> {
+  signal?.throwIfAborted();
   const nodes = (await page.ariaSnapshotJSON({
     mode: "ai",
     timeout: 10_000,
   })) as AriaNode[];
+  // A timed-out step must never remap refs to a document the caller did not see.
+  signal?.throwIfAborted();
   const prefix = /^(f\d+)e\d+$/.exec(nodes[0]?.ref ?? "")?.[1] ?? "";
   mainPrefixes.set(page, prefix);
   if (prefix) {
@@ -139,9 +145,17 @@ export function interactiveOnly(nodes: AriaNode[]): AriaNode[] {
     }
     const node = frame.nodes[frame.index++];
     if (node.role === "text") continue;
-    if (node.children?.length)
-      stack.push({ nodes: node.children, index: 0, out: [], node });
-    else appendInteractive(node, [], frame.out);
+    if (node.children?.length) {
+      // Flatten unconditional wrappers directly into the parent. Otherwise a
+      // wide subtree is copied once per enclosing layout node.
+      if (
+        !node.name &&
+        !isKept(node) &&
+        (LAYOUT.has(node.role) || CELLS.has(node.role))
+      )
+        stack.push({ nodes: node.children, index: 0, out: frame.out });
+      else stack.push({ nodes: node.children, index: 0, out: [], node });
+    } else appendInteractive(node, [], frame.out);
   }
   return out;
 }
@@ -153,20 +167,22 @@ function appendInteractive(
 ) {
   const kept = isKept(node);
   if (!kept && children.length === 0) return;
-  const wrapper =
-    !node.name &&
-    (LAYOUT.has(node.role) ||
-      CELLS.has(node.role) ||
-      (GROUPS.has(node.role) && children.length === 1));
-  if (!kept && wrapper) {
-    for (const child of children) out.push(child);
+  if (!kept && !node.name && GROUPS.has(node.role) && children.length === 1) {
+    out.push(children[0]);
     return;
   }
   // Ancestors keep their role and name, not their text.
   const { text, ...rest } = node;
+  const label =
+    kept && !text && !node.name && node.cursor === "pointer"
+      ? node.children
+          ?.filter((child) => child.role === "text")
+          .map((child) => child.text)
+          .join(" ")
+      : undefined;
   out.push({
     ...rest,
-    ...(kept ? { text } : {}),
+    ...(kept ? { text: label || text } : {}),
     name: kept ? node.name : truncate(node.name, 80),
     children,
   });
@@ -254,23 +270,23 @@ export function find(nodes: AriaNode[], query: string): string[] {
     }
     const node = frame.nodes[frame.index++];
     const children = node.children;
-    if (node.role !== "text") {
+    if (node.role === "text") {
+      // Nested fragments are already represented by their parent.
+      if (stack.length === 1 && contains(node.text))
+        matches.push(nodeLine(node));
+    } else {
       const own =
         contains(node.name) || contains(node.text) || contains(node.url);
-      // A text fragment that matches shows as part of its parent's line
-      const textChildMatch = children?.some(
-        (child) =>
-          child.role === "text" &&
-          (child.text ?? "").toLowerCase().includes(needle),
-      );
+      // Search the joined text shown on the parent's line, including phrases across fragments.
+      const fragments: string[] = [];
+      for (const child of children ?? []) {
+        if (child.role === "text") fragments.push(child.text ?? "");
+      }
+      const childText = fragments.length ? fragments.join(" ") : undefined;
+      const textChildMatch =
+        childText !== undefined && childText.toLowerCase().includes(needle);
       if (own || textChildMatch) {
-        const text =
-          children && textChildMatch && !node.text
-            ? children
-                .filter((child) => child.role === "text")
-                .map((child) => child.text)
-                .join(" ")
-            : undefined;
+        const text = textChildMatch && !node.text ? childText : undefined;
         const line = nodeLine(text && !node.text ? { ...node, text } : node);
         matches.push(path.length ? `${path.join(" > ")} > ${line}` : line);
       }

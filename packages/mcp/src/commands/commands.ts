@@ -56,6 +56,7 @@ import { pageDom, elementDom } from "./browser-dom";
 
 /** What a command can do, provided by the engine for one step */
 export interface StepContext {
+  signal?: AbortSignal;
   args: ParsedArgs;
   io: SessionIO;
   capabilities: Capability[];
@@ -490,7 +491,7 @@ async function snapshotCommand(ctx: StepContext) {
       (await locator.ariaSnapshotJSON({ mode: "ai" })) as { ref?: string }[]
     )[0]?.ref;
   }
-  let nodes = await takeSnapshot(page);
+  let nodes = await takeSnapshot(page, ctx.signal);
   if (scopeRef && scope?.kind !== "ref") scopeRef = shortRef(page, scopeRef);
   if (scopeRef) {
     const node = findByRef(nodes, scopeRef);
@@ -1418,7 +1419,7 @@ export const COMMANDS: CommandDef[] = [
     async run(ctx) {
       const page = await ctx.page();
       const query = positional(ctx.args, 0, '"<text>"');
-      const matches = find(await takeSnapshot(page), query);
+      const matches = find(await takeSnapshot(page, ctx.signal), query);
       ctx.print(
         matches.length
           ? cap(

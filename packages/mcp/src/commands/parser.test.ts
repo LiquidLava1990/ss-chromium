@@ -96,6 +96,25 @@ describe("tokenize", () => {
     expect(() => tokenize(`fill e1 "abc`)).toThrow(/Missing closing/);
   });
 
+  it("rejects adjacent text after quoted arguments without exposing their contents", () => {
+    for (const line of [
+      `fill e1 'it's fine'`,
+      'fill e1 "secret"suffix',
+      'type "secret""other"',
+      'eval "() => 1"e1',
+    ]) {
+      expect(() => tokenize(line)).toThrow(/Expected whitespace.*column/);
+      expect(() => tokenize(line)).not.toThrow(/secret|fine|suffix/);
+    }
+    expect(texts(`type it's`)).toEqual(["type", "it's"]);
+    expect(texts(`fill e1 "it's fine"`)).toEqual(["fill", "e1", "it's fine"]);
+    expect(texts('type "first"\t"second"')).toEqual([
+      "type",
+      "first",
+      "second",
+    ]);
+  });
+
   it("rejects mismatched nested closers even when they later balance", () => {
     expect(() => tokenize("click locator([)] )")).toThrow(
       "Mismatched bracket at column 16: expected ]",
@@ -191,10 +210,38 @@ describe("parseArgs", () => {
     expect(args.flags).toEqual({});
   });
 
+  it("rejects equals syntax without exposing the supplied value", () => {
+    expect(() =>
+      parseArgs("snapshot", tokenize("--max=500"), { max: true }),
+    ).toThrow("Separate the flag");
+    expect(
+      parseArgs("find", tokenize('"--max=500"'), {}).positional[0].text,
+    ).toBe("--max=500");
+  });
+
   it("names the command's help for unknown flags", () => {
     expect(() => parseArgs("click", tokenize("e1 --force"), {})).toThrow(
       "click has no --force flag. Run `help click`",
     );
+  });
+
+  it("rejects inherited properties instead of accepting them as declared flags", () => {
+    expect(() =>
+      parseArgs("snapshot", tokenize("--constructor value"), {}),
+    ).toThrow("snapshot has no --constructor flag");
+    expect(() =>
+      parseArgs(
+        "snapshot",
+        tokenize("--depth 3"),
+        Object.create({ depth: true }),
+      ),
+    ).toThrow("snapshot has no --depth flag");
+    expect(
+      parseArgs("test", tokenize("--constructor value"), { constructor: true })
+        .flags,
+    ).toEqual({
+      constructor: "value",
+    });
   });
 
   it("rejects another unquoted flag in place of a required value", () => {

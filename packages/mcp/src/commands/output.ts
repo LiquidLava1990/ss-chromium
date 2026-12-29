@@ -33,9 +33,11 @@ export function cap(
   max: number,
   hint = 'narrow it with `find "<text>"`, a target (`snapshot <target>`), `--depth N` or `-i`',
 ): string {
+  max = Number.isFinite(max) && max > 0 ? Math.floor(max) : 0;
   if (text.length <= max) return text;
-  let cut = text.lastIndexOf("\n", max);
+  let cut = Math.max(text.lastIndexOf("\n", max), text.lastIndexOf("\r", max));
   if (cut < max * 0.8) cut = max;
+  if (text[cut - 1] === "\r" && text[cut] === "\n") cut--;
   if (
     /[\uD800-\uDBFF]/.test(text[cut - 1]) &&
     /[\uDC00-\uDFFF]/.test(text[cut])
@@ -50,15 +52,28 @@ export function cap(
   return `${text.slice(0, cut)}\n… cut at ${cut} of ${text.length} characters: ${all}${hint}`;
 }
 
-/** Keeps the end of a log (the newest entries) when it's over `max` */
+/** Keeps the newest text, preferring a nearby complete line without discarding over 20% of the budget */
 export function capTail(text: string, max: number): string {
+  max = Number.isFinite(max) && max > 0 ? Math.floor(max) : 0;
   if (text.length <= max) return text;
   const offset = text.length - max;
-  const nextLine = text.indexOf("\n", offset);
+  const nextLF = text.indexOf("\n", offset);
+  const nextCR = text.indexOf("\r", offset);
+  const nextLine =
+    nextLF < 0 ? nextCR : nextCR < 0 ? nextLF : Math.min(nextLF, nextCR);
+  const afterLine =
+    nextLine + (text[nextLine] === "\r" && text[nextLine + 1] === "\n" ? 2 : 1);
   // Keep the newest text even when a log ends with a newline.
   let start =
-    nextLine >= 0 && nextLine + 1 < text.length ? nextLine + 1 : offset;
-  if (text[offset - 1] === "\n") start = offset;
+    nextLine >= 0 && afterLine < text.length && afterLine - offset <= max * 0.2
+      ? afterLine
+      : offset;
+  if (
+    text[offset - 1] === "\n" ||
+    (text[offset - 1] === "\r" && text[offset] !== "\n")
+  )
+    start = offset;
+  if (text[start - 1] === "\r" && text[start] === "\n") start++;
   if (
     /[\uDC00-\uDFFF]/.test(text[start]) &&
     /[\uD800-\uDBFF]/.test(text[start - 1])

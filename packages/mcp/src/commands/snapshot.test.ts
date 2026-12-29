@@ -61,6 +61,24 @@ function deepTree(depth: number, leaf: AriaNode): AriaNode[] {
 }
 
 describe("takeSnapshot", () => {
+  it("ignores a late snapshot after the step is abandoned", async () => {
+    const ariaSnapshotJSON = vi
+      .fn()
+      .mockResolvedValueOnce([{ role: "button", ref: "f2e1" }])
+      .mockResolvedValueOnce([{ role: "button", ref: "f3e1" }]);
+    const page = { ariaSnapshotJSON } as unknown as Page;
+    await takeSnapshot(page);
+    const controller = new AbortController();
+    const pending = takeSnapshot(page, controller.signal);
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(fullRef(page, "e1")).toBe("f2e1");
+    await expect(takeSnapshot(page, controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(ariaSnapshotJSON).toHaveBeenCalledTimes(2);
+  });
+
   it("strips main-frame refs throughout deep trees, preserving other frames", async () => {
     const leaf = { role: "button", ref: "f2e9" };
     const nodes = deepTree(15_000, leaf);
@@ -148,6 +166,35 @@ describe("render", () => {
 });
 
 describe("interactiveOnly", () => {
+  it("retains a clickable wrapper's visible text when it has no accessible name", () => {
+    const nodes = [
+      {
+        role: "generic",
+        cursor: "pointer",
+        ref: "e5",
+        children: [{ role: "text", text: "Archive" }, { role: "img" }],
+      },
+    ];
+    expect(render(interactiveOnly(nodes))).toBe(
+      "- generic [ref=e5] [cursor=pointer]: Archive",
+    );
+  });
+  it("flattens deep layout around wide siblings without losing order or named groups", () => {
+    const children = Array.from({ length: 10000 }, (_, i) => ({
+      role: "button",
+      name: String(i),
+    }));
+    const group = {
+      role: "group",
+      name: "Controls",
+      children: deepTree(10000, { role: "cell", children }),
+    };
+    const nodes = interactiveOnly([group, { role: "link", name: "Next" }]);
+    expect(nodes.map((node) => node.name)).toEqual(["Controls", "Next"]);
+    expect(nodes[0].children?.map((node) => node.name)).toEqual(
+      children.map((node) => node.name),
+    );
+  });
   it("keeps interactive elements, headings and named landmarks, dropping wrappers and text", () => {
     expect(render(interactiveOnly(tree)))
       .toBe(`- heading "Shop" [level=1] [ref=e2]
@@ -208,6 +255,46 @@ describe("interactiveOnly", () => {
 });
 
 describe("find", () => {
+  it("finds standalone text without duplicating nested fragments", () => {
+    expect(
+      find(
+        [
+          { role: "text", text: "Hi" },
+          { role: "paragraph", children: [{ role: "text", text: "Hi" }] },
+        ],
+        "hi",
+      ),
+    ).toEqual(["text: Hi", "paragraph: Hi"]);
+  });
+  it("matches phrases spanning text fragments using the same text it displays", () => {
+    const nodes: AriaNode[] = [
+      {
+        role: "main",
+        children: [
+          {
+            role: "paragraph",
+            ref: "e1",
+            children: [
+              { role: "text", text: "New" },
+              { role: "text", text: "arrivals today" },
+            ],
+          },
+          { role: "paragraph", children: [] },
+          { role: "paragraph", children: [{ role: "button" }] },
+        ],
+      },
+    ];
+    expect(find(nodes, "NEW ARRIVALS")).toEqual([
+      "main > paragraph [ref=e1]: New arrivals today",
+    ]);
+    expect(find(nodes, "today")).toEqual([
+      "main > paragraph [ref=e1]: New arrivals today",
+    ]);
+    expect(find(nodes, "")).toEqual([
+      "main > paragraph [ref=e1]: New arrivals today",
+    ]);
+  });
+
   it("prints matching lines with their named ancestors", () => {
     expect(find(tree, "ARRIVALS")).toEqual([
       'navigation "Main" > link "New arrivals" [url=/new] [ref=e6]',
